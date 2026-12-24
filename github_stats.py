@@ -1,11 +1,42 @@
 #!/usr/bin/python3
 
 import asyncio
+import base64
 import os
+import tempfile
 from typing import Dict, List, Optional, Set, Tuple, Any, cast
 
 import aiohttp
 import requests
+
+
+###############################################################################
+# Source Code Filters
+###############################################################################
+
+# Only these files count towards "lines of code changed". Data, logs, notebooks, lockfiles and markup
+# are left out because a single one can add more lines than all of the real code put together.
+SOURCE_EXTENSIONS = (
+    "asm c cc cpp cs css cu go h hpp ino java js jsx kt m mjs pde php py q r rs s scss sh sql swift "
+    "ts tsx v vhd"
+).split()
+
+# Third-party and generated code that happens to use a source extension.
+IGNORED_PATHS = (
+    "*node_modules/*",
+    "*vendor/*",
+    "*venv/*",
+    "*site-packages/*",
+    "*build/*",
+    "*dist/*",
+    "*CMakeFiles/*",
+    "*.min.*",
+    "*Miniforge*",
+    "*Miniconda*",
+)
+
+# A bigger change to one file is almost certainly generated or pasted in, not written.
+MAX_LINES_PER_FILE_CHANGE = 5000
 
 
 ###############################################################################
@@ -474,30 +505,118 @@ Languages:
             )
         return cast(int, self._total_contributions)
 
+    async def _authored_commits(self, repo: str) -> List[str]:
+        """
+        :return: IDs of the commits GitHub attributes to the user on the default branch
+        """
+        shas: List[str] = []
+        page = 1
+        while True:
+            batch = await self.queries.query_rest(
+                f"/repos/{repo}/commits",
+                {"author": self.username, "per_page": "100", "page": str(page)},
+            )
+            # Empty repositories return an error object instead of a list
+            if not isinstance(batch, list):
+                return shas
+            shas += [commit["sha"] for commit in batch]
+            if len(batch) < 100:
+                return shas
+            page += 1
+
+    async def _source_lines(
+        self, repo: str, shas: List[str], limit: asyncio.Semaphore
+    ) -> Tuple[int, int]:
+        """
+        :return: source code lines added and removed by the given commits
+        """
+        # Pass the token through the environment so it never appears in a command or a log
+        token = base64.b64encode(
+            f"x-access-token:{self.queries.access_token}".encode()
+        ).decode()
+        env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {token}",
+        }
+
+        async def git(*args: str, stdin: bytes = b"") -> str:
+            process = await asyncio.create_subprocess_exec(
+                "git",
+                *args,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            output, _ = await process.communicate(stdin)
+            if process.returncode != 0:
+                # Fail the run so the last good card stays up. The repository may be private, so
+                # do not name it in the public log.
+                raise RuntimeError(f"git {args[0]} failed for a repository")
+            return output.decode(errors="replace")
+
+        additions = 0
+        deletions = 0
+        async with limit:
+            with tempfile.TemporaryDirectory() as folder:
+                await git(
+                    "clone",
+                    "--quiet",
+                    "--bare",
+                    "--single-branch",
+                    "--filter=blob:limit=1m",
+                    f"https://github.com/{repo}.git",
+                    folder,
+                )
+                output = await git(
+                    f"--git-dir={folder}",
+                    "log",
+                    "--no-walk",
+                    "--stdin",
+                    "--no-merges",
+                    "--numstat",
+                    "--format=",
+                    "--",
+                    *[f":(icase)*.{ext}" for ext in SOURCE_EXTENSIONS],
+                    *[f":(exclude,icase){path}" for path in IGNORED_PATHS],
+                    stdin="\n".join(shas).encode(),
+                )
+        for line in output.splitlines():
+            added, deleted, *_ = line.split("\t")
+            if added == "-" or int(added) + int(deleted) > MAX_LINES_PER_FILE_CHANGE:
+                continue
+            additions += int(added)
+            deletions += int(deleted)
+        return additions, deletions
+
     @property
     async def lines_changed(self) -> Tuple[int, int]:
         """
-        :return: count of total lines added, removed, or modified by the user
+        :return: count of source code lines added and removed by the user
         """
         if self._lines_changed is not None:
             return self._lines_changed
-        additions = 0
-        deletions = 0
-        for repo in await self.repos:
-            r = await self.queries.query_rest(f"/repos/{repo}/stats/contributors")
-            for author_obj in r:
-                # Handle malformed response from the API by skipping this repo
-                if not isinstance(author_obj, dict) or not isinstance(
-                    author_obj.get("author", {}), dict
-                ):
-                    continue
-                author = author_obj.get("author", {}).get("login", "")
-                if author != self.username:
-                    continue
+        repos = sorted(await self.repos)
+        commits = await asyncio.gather(*[self._authored_commits(r) for r in repos])
 
-                for week in author_obj.get("weeks", []):
-                    additions += week.get("a", 0)
-                    deletions += week.get("d", 0)
+        # Copies of a project share commits, so count each commit once.
+        seen: Set[str] = set()
+        work = []
+        for repo, shas in zip(repos, commits):
+            new = [sha for sha in shas if sha not in seen]
+            seen.update(new)
+            if new:
+                work.append((repo, new))
+
+        limit = asyncio.Semaphore(6)
+        totals = await asyncio.gather(
+            *[self._source_lines(repo, shas, limit) for repo, shas in work]
+        )
+        additions = sum(t[0] for t in totals)
+        deletions = sum(t[1] for t in totals)
 
         self._lines_changed = (additions, deletions)
         return self._lines_changed
